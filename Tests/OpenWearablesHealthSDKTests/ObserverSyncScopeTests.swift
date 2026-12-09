@@ -25,6 +25,15 @@ final class ObserverSyncScopeTests: XCTestCase {
         }
     }
 
+    func testAWakeForSleepOrAWorkoutSyncsEveryType() {
+        XCTAssertNil(OpenWearablesHealthSDK.changedTypeToSync(forWakeOf: sleep))
+        XCTAssertNil(OpenWearablesHealthSDK.changedTypeToSync(forWakeOf: workout))
+    }
+
+    func testAnHourlyWakeSyncsOnlyItsOwnType() {
+        XCTAssertEqual(OpenWearablesHealthSDK.changedTypeToSync(forWakeOf: heartRate)?.identifier, heartRate.identifier)
+    }
+
     // MARK: - Types one run reads
 
     private var all: [HKSampleType] { [steps, heartRate, energy, sleep, workout] }

@@ -25,7 +25,7 @@ extension OpenWearablesHealthSDK {
                     return
                 }
 
-                self.triggerCombinedSync(changedType: type)
+                self.triggerCombinedSync(changedType: OpenWearablesHealthSDK.changedTypeToSync(forWakeOf: type))
                 completionHandler()
             }
             healthStore.execute(observer)
@@ -41,7 +41,8 @@ extension OpenWearablesHealthSDK {
     /// How often HealthKit may wake the app for new samples of `type`.
     ///
     /// Workouts and sleep arrive a few times a day and are what a user expects to see
-    /// right after they end, so they wake the app at once. Every other type (heart rate,
+    /// right after they end, so they wake the app at once, and such a wake syncs every
+    /// type, so the samples recorded during them arrive with them. Every other type (heart rate,
     /// energy, distance, HRV and the rest a watch writes all day) waits up to an hour:
     /// with `.immediate` they woke the app hundreds of times a day. iOS already caps some
     /// types, such as step count, at hourly whatever is asked for. A foreground open and
@@ -50,6 +51,16 @@ extension OpenWearablesHealthSDK {
         if type is HKWorkoutType { return .immediate }
         if type.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue { return .immediate }
         return .hourly
+    }
+
+    /// The type an observer wake for `type` syncs, or `nil` for every type.
+    ///
+    /// A night or a workout that just ended comes with the heart rate, HRV and other samples
+    /// recorded during it, which wait for their own hourly wake. The backend reads them as
+    /// soon as it sees the sleep or the workout (morning scores, stress), so a wake for an
+    /// `.immediate` type syncs every type. An hourly wake syncs only its own type.
+    internal static func changedTypeToSync(forWakeOf type: HKSampleType) -> HKSampleType? {
+        backgroundDeliveryFrequency(for: type) == .immediate ? nil : type
     }
 
     internal func stopBackgroundDelivery() {
