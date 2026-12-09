@@ -161,9 +161,18 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     internal var backgroundChunkSize: Int = 100
     internal var recordsPerChunk: Int = 2000
     
-    // Debouncing
+    // Debouncing. The work item and the pending types are only touched on `syncDebounceQueue`.
     private var pendingSyncWorkItem: DispatchWorkItem?
     private let syncDebounceQueue = DispatchQueue(label: "health_sync_debounce")
+    /// Types whose observers fired since the last observer sync started.
+    private var pendingChangedTypes: Set<String> = []
+    /// A trigger that named no type asked for every type.
+    private var pendingSyncOfAllTypes = false
+    internal static let observerSyncDebounce: TimeInterval = 2.0
+    /// How long an observer sync that found the slot taken waits before it looks again,
+    /// and how many times it looks: about as long as the observer's background time.
+    internal static let observerSyncRetryDelay: TimeInterval = 5.0
+    internal static let observerSyncMaxRetries = 6
     /// Keeps an observer-driven sync running in the background. Ended by the run that
     /// owns the sync slot when it unwinds, never by a trigger that found the slot taken.
     private var observerBgTask: UIBackgroundTaskIdentifier = .invalid
@@ -927,6 +936,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     // MARK: - Internal: Sync
     
     internal func syncAll(fullExport: Bool, completion: @escaping () -> Void) {
+        syncAll(fullExport: fullExport, onlyTypes: nil, completion: completion)
+    }
+
+    /// `onlyTypes` limits an incremental run to those type identifiers. It is ignored, and
+    /// every type is synced, while a full export is unfinished or a session is left to resume.
+    internal func syncAll(fullExport: Bool, onlyTypes: Set<String>?, completion: @escaping () -> Void) {
         guard !trackedTypes.isEmpty else { completion(); return }
         
         guard self.hasAuth else {
@@ -934,23 +949,50 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             completion()
             return
         }
-        self.collectAllData(fullExport: fullExport, completion: completion)
+        self.collectAllData(fullExport: fullExport, isBackground: false, onlyTypes: onlyTypes, completion: completion)
     }
     
-    internal func triggerCombinedSync() {
+    /// Schedules an observer sync of the types whose observers fired. Triggers within
+    /// `observerSyncDebounce` of each other share one run; `changedType == nil` asks for
+    /// every type.
+    internal func triggerCombinedSync(changedType: HKSampleType? = nil) {
         if isInitialSyncInProgress {
             logMessage("Skipping - initial sync in progress")
             return
         }
         
         beginObserverBgTaskIfNeeded()
+        setObserverSyncPending(true)
         
+        syncDebounceQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let changedType = changedType {
+                self.pendingChangedTypes.insert(changedType.identifier)
+            } else {
+                self.pendingSyncOfAllTypes = true
+            }
+            self.scheduleObserverSync(after: OpenWearablesHealthSDK.observerSyncDebounce, retriesLeft: OpenWearablesHealthSDK.observerSyncMaxRetries)
+        }
+    }
+
+    /// Runs on `syncDebounceQueue`. A run already in the slot may have read the changed
+    /// types before their new samples arrived, so instead of being dropped the observer
+    /// sync looks again a few times; after that the changed types wait for the next
+    /// trigger, foreground sync or background task, which sync every type.
+    private func scheduleObserverSync(after delay: TimeInterval, retriesLeft: Int) {
         pendingSyncWorkItem?.cancel()
         
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            if self.isSyncInProgress && retriesLeft > 0 {
+                self.scheduleObserverSync(after: OpenWearablesHealthSDK.observerSyncRetryDelay, retriesLeft: retriesLeft - 1)
+                return
+            }
+            let onlyTypes: Set<String>? = self.pendingSyncOfAllTypes ? nil : self.pendingChangedTypes
+            self.pendingChangedTypes.removeAll()
+            self.pendingSyncOfAllTypes = false
             self.setObserverSyncPending(false)
-            self.syncAll(fullExport: false) {
+            self.syncAll(fullExport: false, onlyTypes: onlyTypes) {
                 // A trigger that found another run in the slot leaves the assertion to
                 // that run, which ends it from `finishSync` when it unwinds.
                 self.endObserverBgTaskIfIdle()
@@ -958,8 +1000,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         
         pendingSyncWorkItem = workItem
-        setObserverSyncPending(true)
-        syncDebounceQueue.asyncAfter(deadline: .now() + 2.0, execute: workItem)
+        syncDebounceQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
     
     internal func collectAllData(fullExport: Bool, completion: @escaping () -> Void) {
@@ -1013,6 +1054,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     }
     
     internal func collectAllData(fullExport: Bool, isBackground: Bool, completion: @escaping () -> Void) {
+        collectAllData(fullExport: fullExport, isBackground: isBackground, onlyTypes: nil, completion: completion)
+    }
+
+    internal func collectAllData(fullExport: Bool, isBackground: Bool, onlyTypes: Set<String>?, completion: @escaping () -> Void) {
         guard let generation = beginSyncRun() else {
             logMessage("Sync in progress, skipping")
             completion()
@@ -1033,9 +1078,26 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             return
         }
         
-        let queryableTypes = getQueryableTypes()
-        guard !queryableTypes.isEmpty else {
+        let allQueryableTypes = getQueryableTypes()
+        guard !allQueryableTypes.isEmpty else {
             logMessage("No queryable types")
+            finishSync(generation: generation)
+            completion()
+            return
+        }
+        
+        let existingState = loadSyncState()
+        let fullDone = defaults.bool(forKey: fullDoneKey())
+        
+        let queryableTypes = typesForRun(
+            allQueryableTypes,
+            onlyTypes: onlyTypes,
+            requestedFullExport: fullExport,
+            existingState: existingState,
+            initialExportDone: fullDone
+        )
+        guard !queryableTypes.isEmpty else {
+            logMessage("No changed type is tracked - nothing to sync")
             finishSync(generation: generation)
             completion()
             return
@@ -1043,9 +1105,6 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         let typeNames = queryableTypes.map { shortTypeName($0.identifier) }.joined(separator: ", ")
         logMessage("Types to sync (\(queryableTypes.count)): \(typeNames)")
-        
-        let existingState = loadSyncState()
-        let fullDone = defaults.bool(forKey: fullDoneKey())
 
         if let statusCode = existingState?.permanentFailureStatusCode {
             logMessage("Sync remains paused after permanent HTTP \(statusCode); clear or reset the sync session to retry")
@@ -1162,6 +1221,28 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             startRoundRobin()
         }
     }
+    /// The types one run reads. A run limited to the types whose observers fired reads only
+    /// those, and only when it would start a fresh incremental session: an unfinished full
+    /// export or a session left to resume keeps every type, so finishing it never drops the
+    /// cursors of a type left out. Anchors are kept per type, so a type that is not read
+    /// keeps its place for the next run.
+    internal func typesForRun(
+        _ types: [HKSampleType],
+        onlyTypes: Set<String>?,
+        requestedFullExport: Bool,
+        existingState: SyncState?,
+        initialExportDone: Bool
+    ) -> [HKSampleType] {
+        guard let onlyTypes = onlyTypes else { return types }
+        guard existingState == nil else { return types }
+        guard !resolveFullExport(
+            requestedFullExport: requestedFullExport,
+            existingState: existingState,
+            initialExportDone: initialExportDone
+        ) else { return types }
+        return types.filter { onlyTypes.contains($0.identifier) }
+    }
+
     /// Resolve the requested mode without ever replacing an unfinished full
     /// export with an incremental session. Kept separate so the regression can
     /// be verified without requiring a live HealthKit store.

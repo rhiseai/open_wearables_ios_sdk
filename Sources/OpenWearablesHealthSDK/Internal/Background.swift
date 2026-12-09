@@ -25,14 +25,31 @@ extension OpenWearablesHealthSDK {
                     return
                 }
 
-                self.triggerCombinedSync()
+                self.triggerCombinedSync(changedType: type)
                 completionHandler()
             }
             healthStore.execute(observer)
             activeObserverQueries.append(observer)
-            healthStore.enableBackgroundDelivery(for: type, frequency: .immediate) { _, _ in }
+            healthStore.enableBackgroundDelivery(
+                for: type,
+                frequency: OpenWearablesHealthSDK.backgroundDeliveryFrequency(for: type)
+            ) { _, _ in }
         }
         logMessage("Background observers registered for \(observableTypes.count) types")
+    }
+
+    /// How often HealthKit may wake the app for new samples of `type`.
+    ///
+    /// Workouts and sleep arrive a few times a day and are what a user expects to see
+    /// right after they end, so they wake the app at once. Every other type (heart rate,
+    /// energy, distance, HRV and the rest a watch writes all day) waits up to an hour:
+    /// with `.immediate` they woke the app hundreds of times a day. iOS already caps some
+    /// types, such as step count, at hourly whatever is asked for. A foreground open and
+    /// `BGAppRefreshTask` still sync every type.
+    internal static func backgroundDeliveryFrequency(for type: HKSampleType) -> HKUpdateFrequency {
+        if type is HKWorkoutType { return .immediate }
+        if type.identifier == HKCategoryTypeIdentifier.sleepAnalysis.rawValue { return .immediate }
+        return .hourly
     }
 
     internal func stopBackgroundDelivery() {
