@@ -10,7 +10,7 @@ extension OpenWearablesHealthSDK {
         for q in activeObserverQueries { healthStore.stop(q) }
         activeObserverQueries.removeAll()
 
-        let observableTypes = getQueryableTypes()
+        let observableTypes = self.observableTypes()
 
         for type in observableTypes {
             let observer = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, completionHandler, error in
@@ -63,11 +63,20 @@ extension OpenWearablesHealthSDK {
         backgroundDeliveryFrequency(for: type) == .immediate ? nil : type
     }
 
+    /// Queryable types eligible for `HKObserverQuery` and `enableBackgroundDelivery`.
+    ///
+    /// HealthKit rejects `HKCorrelationType` (such as `food`) in background delivery;
+    /// meals are observed via their constituent dietary quantity types instead, and
+    /// `typesForRun` pulls `food` into any incremental dietary wake.
+    internal func observableTypes() -> [HKSampleType] {
+        getQueryableTypes().filter { !($0 is HKCorrelationType) }
+    }
+
     internal func stopBackgroundDelivery() {
         for q in activeObserverQueries { healthStore.stop(q) }
         activeObserverQueries.removeAll()
         
-        let observableTypes = getQueryableTypes()
+        let observableTypes = self.observableTypes()
         
         for t in observableTypes {
             healthStore.disableBackgroundDelivery(for: t) { _, _ in }
@@ -115,6 +124,7 @@ extension OpenWearablesHealthSDK {
         scheduleAppRefresh()
         runBackgroundSync(
             label: "BGAppRefresh",
+            trigger: .appRefresh,
             retryOutbox: false,
             setExpirationHandler: { task.expirationHandler = $0 },
             complete: { task.setTaskCompleted(success: $0) }
@@ -126,6 +136,7 @@ extension OpenWearablesHealthSDK {
         scheduleProcessing()
         runBackgroundSync(
             label: "BGProcessing",
+            trigger: .processing,
             retryOutbox: true,
             setExpirationHandler: { task.expirationHandler = $0 },
             complete: { task.setTaskCompleted(success: $0) }
@@ -143,6 +154,7 @@ extension OpenWearablesHealthSDK {
     /// exactly once, from the run or from the expiration handler.
     internal func runBackgroundSync(
         label: String,
+        trigger: SyncTrigger,
         retryOutbox: Bool,
         setExpirationHandler: (@escaping () -> Void) -> Void,
         complete: @escaping (Bool) -> Void
@@ -155,7 +167,7 @@ extension OpenWearablesHealthSDK {
         }
 
         if retryOutbox { retryOutboxIfPossible() }
-        collectAllData(fullExport: false, isBackground: true) {
+        collectAllData(fullExport: false, isBackground: true, trigger: trigger) {
             completion.finish(success: true)
         }
     }

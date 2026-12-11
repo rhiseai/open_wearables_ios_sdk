@@ -40,4 +40,45 @@ final class ZoneOffsetTests: XCTestCase {
         let unknown: [String: Any] = [HKMetadataKeyTimeZone: "Not/AZone"]
         XCTAssertEqual(sdk.zoneOffset(metadata: unknown, date: date("2026-01-15T12:00:00Z"), deviceTimeZone: newYork), "-05:00")
     }
+
+    func testFoodChildWithoutZoneInheritsItsFoodCorrelationsZoneAndFallsBackToZoneLog() throws {
+        let previous = sdk.zoneLog
+        let suiteName = "ZoneOffsetTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer {
+            sdk.zoneLog = previous
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let log = ZoneLog(defaults: defaults)
+        let at = date("2026-01-15T12:00:00Z")
+        log.record(newYork, at: date("2026-01-01T00:00:00Z"))
+        sdk.zoneLog = log
+
+        let proteinType = HKQuantityType.quantityType(forIdentifier: .dietaryProtein)!
+        let foodType = HKObjectType.correlationType(forIdentifier: .food)!
+
+        let childOfZonedFood = HKQuantitySample(
+            type: proteinType, quantity: HKQuantity(unit: .gram(), doubleValue: 25), start: at, end: at
+        )
+        let zonedFood = HKCorrelation(
+            type: foodType, start: at, end: at, objects: [childOfZonedFood], metadata: [HKMetadataKeyTimeZone: "Asia/Tokyo"]
+        )
+        let childOfUnzonedFood = HKQuantitySample(
+            type: proteinType, quantity: HKQuantity(unit: .gram(), doubleValue: 15), start: at, end: at
+        )
+        let unzonedFood = HKCorrelation(
+            type: foodType, start: at, end: at, objects: [childOfUnzonedFood], metadata: nil
+        )
+
+        let payload = sdk.buildCombinedPayload(samples: [zonedFood, unzonedFood])
+        let data = try XCTUnwrap(payload["data"] as? [String: Any])
+        let records = try XCTUnwrap(data["records"] as? [[String: Any]])
+
+        let zonedChildRow = records.first { $0["id"] as? String == childOfZonedFood.uuid.uuidString }
+        XCTAssertEqual(zonedChildRow?["zoneOffset"] as? String, "+09:00")
+
+        let unzonedChildRow = records.first { $0["id"] as? String == childOfUnzonedFood.uuid.uuidString }
+        XCTAssertEqual(unzonedChildRow?["zoneOffset"] as? String, "-05:00")
+    }
 }

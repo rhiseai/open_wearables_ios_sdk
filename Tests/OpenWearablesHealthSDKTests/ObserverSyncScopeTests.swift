@@ -87,4 +87,45 @@ final class ObserverSyncScopeTests: XCTestCase {
             XCTAssertTrue(types.isEmpty)
         }
     }
+
+    func testObservableTypesOmitCorrelationsButKeepDietaryQuantities() {
+        withIsolatedSDK { sdk, _ in
+            let previous = sdk.trackedTypes
+            defer { sdk.trackedTypes = previous }
+
+            sdk.trackedTypes = sdk.mapTypes([.dietaryProtein, .bloodPressure, .steps])
+            let observable = sdk.observableTypes().map(\.identifier)
+
+            XCTAssertFalse(observable.contains(HKCorrelationTypeIdentifier.food.rawValue))
+            XCTAssertFalse(observable.contains(HKCorrelationTypeIdentifier.bloodPressure.rawValue))
+            XCTAssertTrue(observable.contains(HKQuantityTypeIdentifier.dietaryProtein.rawValue))
+            XCTAssertTrue(observable.contains(HKQuantityTypeIdentifier.stepCount.rawValue))
+        }
+    }
+
+    func testADietaryWakeIncludesTheFoodCorrelationWhileAHeartRateWakeDoesNot() {
+        withIsolatedSDK { sdk, _ in
+            let protein = HKQuantityType.quantityType(forIdentifier: .dietaryProtein)!
+            let food = HKObjectType.correlationType(forIdentifier: .food)!
+            let tracked: [HKSampleType] = [steps, heartRate, protein, food]
+
+            let dietaryRun = sdk.typesForRun(
+                tracked,
+                onlyTypes: [protein.identifier],
+                requestedFullExport: false,
+                existingState: nil,
+                initialExportDone: true
+            )
+            XCTAssertEqual(dietaryRun.map(\.identifier), [protein.identifier, food.identifier])
+
+            let heartRateRun = sdk.typesForRun(
+                tracked,
+                onlyTypes: [heartRate.identifier],
+                requestedFullExport: false,
+                existingState: nil,
+                initialExportDone: true
+            )
+            XCTAssertEqual(heartRateRun.map(\.identifier), [heartRate.identifier])
+        }
+    }
 }
