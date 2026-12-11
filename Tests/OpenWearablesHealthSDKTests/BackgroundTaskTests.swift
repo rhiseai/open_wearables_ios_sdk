@@ -112,7 +112,7 @@ final class BackgroundTaskTests: XCTestCase {
 
     // MARK: - Observer sync
 
-    func testObserverTaskIsKeptByTheRunInTheSlotAndEndedWhenItUnwinds() {
+    func testObserverTaskIsKeptByTheRunInTheSlotAndEndedWhenTheWaitingSyncUnwinds() {
         withIsolatedSDK { sdk, _ in
             withFakeBackgroundTasks { host in
                 guard let generation = sdk.beginSyncRun() else { return XCTFail("could not claim the sync slot") }
@@ -121,12 +121,15 @@ final class BackgroundTaskTests: XCTestCase {
                 guard let task = host.begun(named: "health_combined_sync").first else {
                     return XCTFail("the observer trigger did not begin a background task")
                 }
-                // The debounced trigger runs after 2s and finds the slot taken.
+                // The debounced trigger runs after 2s, finds the slot taken and waits for it.
                 RunLoop.current.run(until: Date().addingTimeInterval(2.5))
                 XCTAssertTrue(host.isLive(task), "a trigger that found the slot taken must not end the run's task")
 
                 sdk.finishSync(generation: generation)
+                XCTAssertTrue(host.isLive(task), "the observer sync waiting for the slot has not run yet")
 
+                // It looks again 5s later, runs, and ends the task when it unwinds.
+                XCTAssertTrue(waitUntil(timeout: 8) { !host.isLive(task) })
                 XCTAssertEqual(host.ended, [task])
                 XCTAssertFalse(sdk.hasObserverBgTask)
             }
