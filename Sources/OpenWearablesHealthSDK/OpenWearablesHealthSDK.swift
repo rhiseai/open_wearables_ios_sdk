@@ -251,6 +251,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         return sessionEpoch
     }
     
+    /// How the latest runs went; part of `getSyncStatus()` (Rhise fork, RHISE-9635).
+    internal private(set) lazy var syncRunLog = SyncRunLog { [unowned self] in self.syncRunLogFilePath() }
+
     // Outbox retry state
     internal var isRetryingOutbox = false
     internal let outboxRetryLock = NSLock()
@@ -359,6 +362,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     private override init() {
         super.init()
+        // `lazy` is not thread-safe: create it before any run can touch it.
+        _ = syncRunLog
         // Fresh BGTask processes never see `configure` before the first refresh.
         self.host = OpenWearablesHealthSdkKeychain.getHost()
         
@@ -463,6 +468,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         bumpSessionEpoch()
         clearSyncSession()
+        syncRunLog.clear()
         resetAllAnchors()
         clearOutbox()
         
@@ -538,6 +544,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         cancelAllBGTasks()
         resetAllAnchors()
         clearSyncSession()
+        syncRunLog.clear()
         clearOutbox()
         OpenWearablesHealthSdkKeychain.clearAll()
         
@@ -729,11 +736,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     public func syncRecentWindow(sinceMillis: Double, types: [HealthDataType]? = nil, completion: @escaping (Bool) -> Void) {
         guard userId != nil, hasAuth, let endpoint = syncEndpoint, let credential = authCredential else {
             logMessage("syncRecentWindow: not signed in")
+            syncRunLog.skip(.notSignedIn, trigger: .recentWindow)
             completion(false)
             return
         }
         guard HKHealthStore.isHealthDataAvailable() else {
             logMessage("syncRecentWindow: HealthKit not available")
+            syncRunLog.skip(.healthKitUnavailable, trigger: .recentWindow)
             completion(false)
             return
         }
@@ -747,15 +756,17 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         guard !sampleTypes.isEmpty else {
             logMessage("syncRecentWindow: no queryable types")
+            syncRunLog.skip(.noTypes, trigger: .recentWindow)
             completion(false)
             return
         }
         if let statusCode = loadSyncState()?.permanentFailureStatusCode {
             logMessage("syncRecentWindow: paused after permanent HTTP \(statusCode)")
+            syncRunLog.skip(.paused, trigger: .recentWindow)
             completion(false)
             return
         }
-        guard let generation = beginSyncRun() else {
+        guard let generation = beginSyncRun(trigger: .recentWindow) else {
             logMessage("syncRecentWindow: another sync is in progress")
             completion(false)
             return
@@ -769,6 +780,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         var collected: [HKSample] = []
         var queryFailed = false
         let group = DispatchGroup()
+        syncRunLog.update(generation: generation) { $0.typesTotal = sampleTypes.count }
 
         for type in sampleTypes {
             group.enter()
@@ -778,6 +790,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 limit: HKObjectQueryNoLimit,
                 sortDescriptors: nil
             ) { [weak self] _, samples, error in
+                self?.noteReadEnded(type.identifier, generation: generation, samples: samples?.count ?? 0, error: error)
                 if let error = error {
                     self?.logMessage("syncRecentWindow: \(self?.shortTypeName(type.identifier) ?? type.identifier) error: \(error.localizedDescription)")
                     // A type HealthKit cannot read contributes nothing, as it does to the
@@ -806,12 +819,14 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             let failed = queryFailed
             collectLock.unlock()
             guard !failed else {
+                self.noteOutcome(.readFailed, generation: generation)
                 self.finishSync(generation: generation)
                 completion(false)
                 return
             }
             guard !collected.isEmpty else {
                 self.logMessage("syncRecentWindow: nothing to re-upload")
+                self.noteOutcome(.completed, generation: generation)
                 self.finishSync(generation: generation)
                 completion(true)
                 return
@@ -822,6 +837,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 credential: credential,
                 generation: generation
             ) { ok in
+                if ok { self.noteOutcome(.completed, generation: generation) }
                 self.finishSync(generation: generation)
                 self.logMessage("syncRecentWindow: processed \(collected.count) samples (ok=\(ok))")
                 completion(ok)
@@ -907,6 +923,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             inBackground: backgroundTimeRemainingIfInBackground() != nil,
             trigger: .recentWindow
         )
+        noteUploadStarted(generation: generation)
         uploadCombinedPayload(
             payload: buildCombinedPayload(samples: chunks[index], knownFoodChildIds: knownFoodChildIds),
             endpoint: endpoint,
@@ -914,6 +931,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             generation: generation,
             syncContext: syncContext
         ) { [weak self] success in
+            self?.noteUploadEnded(generation: generation, samples: chunks[index].count, sent: success)
             guard let self = self, success else {
                 completion(false)
                 return
@@ -1043,9 +1061,14 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         onlyTypes: Set<String>? = nil,
         completion: @escaping () -> Void
     ) {
-        guard !trackedTypes.isEmpty else { completion(); return }
+        guard !trackedTypes.isEmpty else {
+            syncRunLog.skip(.noTypes, trigger: trigger)
+            completion()
+            return
+        }
 
         guard self.hasAuth else {
+            syncRunLog.skip(.notSignedIn, trigger: trigger)
             self.logMessage("No auth credential for sync")
             completion()
             return
@@ -1162,7 +1185,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         onlyTypes: Set<String>? = nil,
         completion: @escaping () -> Void
     ) {
-        guard let generation = beginSyncRun() else {
+        guard let generation = beginSyncRun(trigger: trigger) else {
             logMessage("Sync in progress, skipping")
             completion()
             return
@@ -1170,6 +1193,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         guard HKHealthStore.isHealthDataAvailable() else {
             logMessage("HealthKit not available")
+            noteOutcome(.healthKitUnavailable, generation: generation)
             finishSync(generation: generation)
             completion()
             return
@@ -1177,6 +1201,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         guard self.authCredential != nil, let endpoint = self.syncEndpoint else {
             logMessage("No auth credential or endpoint")
+            noteOutcome(.notSignedIn, generation: generation)
             finishSync(generation: generation)
             completion()
             return
@@ -1185,6 +1210,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         let allQueryableTypes = getQueryableTypes()
         guard !allQueryableTypes.isEmpty else {
             logMessage("No queryable types")
+            noteOutcome(.noTypes, generation: generation)
             finishSync(generation: generation)
             completion()
             return
@@ -1202,6 +1228,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         )
         guard !queryableTypes.isEmpty else {
             logMessage("No changed type is tracked - nothing to sync")
+            noteOutcome(.noTypes, generation: generation)
             finishSync(generation: generation)
             completion()
             return
@@ -1209,9 +1236,11 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         
         let typeNames = queryableTypes.map { shortTypeName($0.identifier) }.joined(separator: ", ")
         logMessage("Types to sync (\(queryableTypes.count)): \(typeNames)")
+        syncRunLog.update(generation: generation) { $0.typesTotal = queryableTypes.count }
 
         if let statusCode = existingState?.permanentFailureStatusCode {
             logMessage("Sync remains paused after permanent HTTP \(statusCode); clear or reset the sync session to retry")
+            noteOutcome(.paused, generation: generation)
             finishSync(generation: generation)
             completion()
             return
@@ -1279,6 +1308,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 }
                 
                 if allTypesCompleted {
+                    self.noteOutcome(.completed, generation: generation)
                     self.finalizeSyncState()
                 } else {
                     self.logMessage("Sync incomplete - will resume remaining types later")
@@ -1532,6 +1562,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             
             guard let freshCredential = self.authCredential else {
                 self.logMessage("No auth credential available for upload")
+                self.noteOutcome(.notSignedIn, generation: rrState.generation)
                 completion(false)
                 return
             }
@@ -1545,6 +1576,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             // deduplicated server-side) when the sync resumes.
             if let remaining = self.backgroundTimeRemainingIfInBackground(), remaining < 5 {
                 self.logMessage("Background time low (\(Int(remaining))s left) - pausing sync before next upload")
+                self.noteOutcome(.backgroundTimeLow, generation: rrState.generation)
                 completion(false)
                 return
             }
@@ -1573,11 +1605,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                         trigger: rrState.trigger
                     )
 
+                    self.noteUploadStarted(generation: rrState.generation)
                     self.uploadCombinedPayload(
                         payload: payload, endpoint: endpoint, credential: freshCredential,
                         generation: rrState.generation, syncContext: syncContext
                     ) { [weak self] sendSuccess in
                         guard let self = self else { completion(false); return }
+                        self.noteUploadEnded(generation: rrState.generation, samples: allSamples.count, sent: sendSuccess)
                         if !sendSuccess { completion(false); return }
                         if self.isSyncCancelled(generation: rrState.generation) {
                             completion(false)
@@ -1886,13 +1920,19 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         }
         
         let type = types[index]
+        // Also a HealthKit read, with the same way to hang. Not counted in `readsDone`.
+        noteReadStarted(type.identifier, generation: rrState.generation)
         captureCurrentAnchor(for: type) { [weak self] outcome in
             guard let self = self else { completion(false); return }
+            self.syncRunLog.update(generation: rrState.generation) { $0.readingType = nil }
             if self.isSyncCancelled(generation: rrState.generation) {
                 completion(false)
                 return
             }
             guard self.recordAnchorCapture(outcome, for: type.identifier) else {
+                self.noteOutcome(
+                    self.pendingSyncAfterUnlock ? .deviceLocked : .readFailed, generation: rrState.generation
+                )
                 completion(false)
                 return
             }
@@ -1958,6 +1998,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             [weak self] _, samplesOrNil, error in
             autoreleasepool {
                 guard let self = self else { completion(false, [], nil, false); return }
+                self.noteReadEnded(type.identifier, generation: generation, samples: samplesOrNil?.count ?? 0, error: error)
                 
                 if self.isSyncCancelled(generation: generation) { completion(false, [], nil, false); return }
                 
@@ -1966,6 +2007,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     case .retryAfterUnlock:
                         self.logMessage("\(self.shortTypeName(type.identifier)): protected data inaccessible - pausing sync")
                         self.pendingSyncAfterUnlock = true
+                        self.noteOutcome(.deviceLocked, generation: generation)
                         completion(false, [], nil, false)
                     case .unreadable:
                         self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
@@ -1974,6 +2016,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                         // Not "done": the export would mark the type complete with the rest
                         // of its history unread. The cursor stays, the next run retries.
                         self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - pausing sync")
+                        self.noteOutcome(.readFailed, generation: generation)
                         completion(false, [], nil, false)
                     }
                     return
@@ -1993,6 +2036,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
         }
         
+        noteReadStarted(type.identifier, generation: generation)
         healthStore.execute(query)
     }
     
@@ -2011,6 +2055,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             [weak self] _, samplesOrNil, deletedObjects, newAnchor, error in
             autoreleasepool {
                 guard let self = self else { completion(false, [], nil, nil, false); return }
+                self.noteReadEnded(type.identifier, generation: generation, samples: samplesOrNil?.count ?? 0, error: error)
                 
                 if self.isSyncCancelled(generation: generation) { completion(false, [], nil, nil, false); return }
                 
@@ -2019,6 +2064,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     case .retryAfterUnlock:
                         self.logMessage("\(self.shortTypeName(type.identifier)): protected data inaccessible - pausing sync")
                         self.pendingSyncAfterUnlock = true
+                        self.noteOutcome(.deviceLocked, generation: generation)
                         completion(false, [], nil, nil, false)
                     case .unreadable, .retryLater:
                         // Skipping returns no anchor, so the saved one stays and the next run
@@ -2052,6 +2098,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             }
         }
         
+        noteReadStarted(type.identifier, generation: generation)
         healthStore.execute(query)
     }
     
@@ -2108,7 +2155,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     /// Claims the sync slot for a new run and returns its generation, or nil when
     /// another run still owns it.
-    internal func beginSyncRun() -> Int? {
+    internal func beginSyncRun(trigger: SyncTrigger? = nil) -> Int? {
         syncLock.lock()
         
         var takeOverStaleRun = false
@@ -2119,6 +2166,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             guard let requestedAt = cancelRequestedAt,
                   Date().timeIntervalSince(requestedAt) > OpenWearablesHealthSDK.cancelledSyncTakeoverDelay else {
                 syncLock.unlock()
+                syncRunLog.skip(.busy, trigger: trigger)
                 return nil
             }
             takeOverStaleRun = true
@@ -2130,6 +2178,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         cancelRequestedAt = nil
         let generation = syncGeneration
         syncLock.unlock()
+        syncRunLog.begin(generation: generation, trigger: trigger)
         
         if takeOverStaleRun {
             cancelInFlightSyncUploads(reason: "syncTakeover")
@@ -2152,6 +2201,8 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
             syncLock.unlock()
             return
         }
+        // Before the slot is free, so the next run never finds this one still open.
+        syncRunLog.end(generation: generation, cancelled: generation <= cancelledGeneration)
         isSyncing = false
         isInitialSyncInProgress = false
         cancelRequestedAt = nil

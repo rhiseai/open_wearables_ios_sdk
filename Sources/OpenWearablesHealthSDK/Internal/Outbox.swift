@@ -72,6 +72,7 @@ extension OpenWearablesHealthSDK {
                 stage: "sync", requestId: requestId, declaredBytes: payloadData.count,
                 task: completedTask, statusCode: statusCode, error: error
             )
+            self.noteUploadResponse(generation: generation, status: statusCode, error: error)
             
             if self.isSyncCancelled(generation: generation) {
                 completion(false)
@@ -175,6 +176,7 @@ extension OpenWearablesHealthSDK {
                         stage: "sync-401-retry", requestId: requestId, declaredBytes: payloadData.count,
                         task: completedTask, statusCode: retryStatus, error: retryError
                     )
+                    self.noteUploadResponse(generation: generation, status: retryStatus, error: retryError)
                     
                     if self.isSyncCancelled(generation: generation) {
                         completion(false)
