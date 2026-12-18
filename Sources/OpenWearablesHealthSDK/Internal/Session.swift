@@ -262,6 +262,10 @@ extension OpenWearablesHealthSDK {
     // MARK: - Get Sync Status
     
     internal func getSyncStatusDict() -> [String: Any] {
+        syncSessionStatus().merging(syncRunLog.dictionary) { current, _ in current }
+    }
+
+    private func syncSessionStatus() -> [String: Any] {
         // Whether the initial full export (newest-first crawl of the whole history)
         // has ever completed for this user. False = historical sync still pending
         // or in progress; apps can use this to show a "keep the app open" hint.
