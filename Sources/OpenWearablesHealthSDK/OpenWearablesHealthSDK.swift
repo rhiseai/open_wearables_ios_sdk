@@ -169,6 +169,9 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     internal var trackedTypes: [HKSampleType] = []
     internal var backgroundChunkSize: Int = 100
     internal var recordsPerChunk: Int = 2000
+    internal var deletionStoreCache: DeletionIndexStore?
+    internal let deletionStoreLock = NSLock()
+    internal var deletionQuerySucceededTypes: Set<String> = []
     
     // Debouncing. The work item and the pending types are only touched on `syncDebounceQueue`.
     private var pendingSyncWorkItem: DispatchWorkItem?
@@ -546,6 +549,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
         clearSyncSession()
         syncRunLog.clear()
         clearOutbox()
+        clearDeletionIndex()
         OpenWearablesHealthSdkKeychain.clearAll()
         
         logMessage("Sign out complete - all sync state reset")
@@ -1307,15 +1311,30 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                     }
                 }
                 
-                if allTypesCompleted {
+                let finish = {
+                    self.fullSyncStartTime = nil
+                    self.finishSync(generation: generation)
+                    completion()
+                }
+                guard allTypesCompleted else {
+                    self.logMessage("Sync incomplete - will resume remaining types later")
+                    self.deletionStore().flush()
+                    finish()
+                    return
+                }
+                // Finalized after maintenance, so its day resends join this sync session.
+                self.runDeletionMaintenance(
+                    types: queryableTypes, endpoint: endpoint, generation: generation, trigger: trigger
+                ) {
+                    guard !self.isSyncCancelled(generation: generation) else {
+                        self.finishSync(generation: generation)
+                        completion()
+                        return
+                    }
                     self.noteOutcome(.completed, generation: generation)
                     self.finalizeSyncState()
-                } else {
-                    self.logMessage("Sync incomplete - will resume remaining types later")
+                    finish()
                 }
-                self.fullSyncStartTime = nil
-                self.finishSync(generation: generation)
-                completion()
             }
         }
         
@@ -1620,6 +1639,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
 
                         // Phase 3: Update progress for all types that had data
                         for result in withData {
+                            self.recordSyncedSamples(type: result.type, samples: result.samples)
                             if fullExport {
                                 self.updateTypeProgress(
                                     typeIdentifier: result.type.identifier, sentInChunk: result.count,
@@ -2070,10 +2090,12 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                         // Skipping returns no anchor, so the saved one stays and the next run
                         // reads this type again; pausing would hold back every other type.
                         self.logMessage("\(self.shortTypeName(type.identifier)): \(error.localizedDescription) - skipping")
+                        self.setDeletionQuerySucceeded(type, false)
                         completion(true, [], nil, nil, true)
                     }
                     return
                 }
+                self.setDeletionQuerySucceeded(type, true)
                 
                 let samples = samplesOrNil ?? []
                 let deletedCount = deletedObjects?.count ?? 0
@@ -2093,6 +2115,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 // chunk with samples + deletions look like the last one, so the anchor
                 // for the remaining (unfetched) data was never advanced.
                 let isLastChunk = (samples.count + deletedCount) < chunkLimit
+                self.enqueueDeletions(type: type, objects: deletedObjects)
                 self.logMessage("  \(self.shortTypeName(type.identifier)): \(samples.count) samples" + (deletedCount > 0 ? ", \(deletedCount) deleted" : ""))
                 completion(true, samples, newAnchor, anchorData, isLastChunk)
             }
@@ -2106,10 +2129,10 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     
     private func captureCurrentAnchor(for type: HKSampleType, completion: @escaping (AnchorCaptureOutcome) -> Void) {
         logMessage("  \(shortTypeName(type.identifier)): saving anchor...")
-        captureAnchorStep(type: type, anchor: nil, limit: 10000, completion: completion)
+        captureAnchorStep(type: type, anchor: nil, limit: 10000, store: deletionStore(), completion: completion)
     }
     
-    private func captureAnchorStep(type: HKSampleType, anchor: HKQueryAnchor?, limit: Int, completion: @escaping (AnchorCaptureOutcome) -> Void) {
+    private func captureAnchorStep(type: HKSampleType, anchor: HKQueryAnchor?, limit: Int, store: DeletionIndexStore, completion: @escaping (AnchorCaptureOutcome) -> Void) {
         let syncPredicate: NSPredicate? = {
             guard let start = syncStartDate() else { return nil }
             return HKQuery.predicateForSamples(withStart: start, end: nil, options: [])
@@ -2135,12 +2158,13 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
                 }
                 return
             }
+            self.enqueueDeletions(type: type, objects: deletedObjects, store: store)
             
             // Deleted objects count against the query limit too. Ignoring them made
             // the recursion stop early with an anchor that wasn't fully advanced.
             let count = (samples?.count ?? 0) + (deletedObjects?.count ?? 0)
             if count >= limit {
-                self.captureAnchorStep(type: type, anchor: newAnchor, limit: limit, completion: completion)
+                self.captureAnchorStep(type: type, anchor: newAnchor, limit: limit, store: store, completion: completion)
             } else if let newAnchor = newAnchor {
                 completion(.captured(newAnchor))
             } else {
@@ -2217,7 +2241,7 @@ public final class OpenWearablesHealthSDK: NSObject, URLSessionDelegate, URLSess
     /// background, or `nil` when it is active (foreground has no time limit).
     /// UIApplication state must be read on the main thread; sync uploads complete
     /// on the main queue, so guard against deadlocking with `Thread.isMainThread`.
-    private func backgroundTimeRemainingIfInBackground() -> TimeInterval? {
+    internal func backgroundTimeRemainingIfInBackground() -> TimeInterval? {
         let read: () -> TimeInterval? = {
             guard UIApplication.shared.applicationState == .background else { return nil }
             return UIApplication.shared.backgroundTimeRemaining
